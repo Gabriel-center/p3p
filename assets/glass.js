@@ -7,9 +7,11 @@
 // Só Chrome, Edge e Android aplicam filtro SVG no backdrop-filter; no Safari e no Firefox o controle fica
 // com o vidro feito só com CSS (desfoque, saturação e luz na borda). Nada roda por quadro: o mapa só é
 // refeito quando o tamanho do controle muda.
+// Cantos: o mapa segue o mesmo canto que o CSS desenha. Com corner-shape: squircle (superelipse de grau 4)
+// a curvatura cresce aos poucos a partir da reta, sem o salto do arco de círculo; com canto comum, grau 2.
 const N = 1.5;
 let root = null, seq = 0;
-const cache = new Map();      // "w×h×r" → id do filtro
+const cache = new Map();      // "w×h×r×n" → id do filtro
 const watched = new WeakMap();
 
 export const refracts = (() => {
@@ -47,8 +49,22 @@ function profile(samples = 128) {
   return out;
 }
 const PROFILE = profile();
+// Lê o perfil com interpolação linear, para a borda não andar em degraus.
+function profileAt(t) {
+  const f = Math.min(1, Math.max(0, t)) * (PROFILE.length - 1), i = Math.floor(f), k = f - i;
+  return i >= PROFILE.length - 1 ? PROFILE[PROFILE.length - 1] : PROFILE[i] * (1 - k) + PROFILE[i + 1] * k;
+}
 
-function displacementMap(w, h, r, bezel, maxPx) {
+/** Grau da superelipse do canto, a partir do corner-shape calculado (2 = arco de círculo). */
+function cornerExponent(cs) {
+  const v = cs.getPropertyValue('corner-top-left-shape') || cs.getPropertyValue('corner-shape') || '';
+  if (/squircle/.test(v)) return 4;
+  const m = /superellipse\(\s*([-\d.]+)/.exec(v);
+  if (m) { const k = parseFloat(m[1]); if (k >= 1 && k <= 4) return Math.pow(2, k); }
+  return 2;
+}
+
+function displacementMap(w, h, r, n, bezel, maxPx) {
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
   const ctx = c.getContext('2d');
@@ -61,16 +77,25 @@ function displacementMap(w, h, r, bezel, maxPx) {
       const px = x + 0.5 - hw, py = y + 0.5 - hh;
       const qx = Math.abs(px) - (hw - r), qy = Math.abs(py) - (hh - r);
       const ox = Math.max(qx, 0), oy = Math.max(qy, 0);
-      const outside = Math.hypot(ox, oy) + Math.min(Math.max(qx, qy), 0) - r;
+      // Canto em superelipse |x|^n + |y|^n = r^n. Distância aproximada: valor da função dividido pelo
+      // tamanho do gradiente; a normal é o gradiente, que gira sem saltos da reta para o canto.
+      let outside, nx, ny;
+      if (ox > 0 || oy > 0) {
+        const ax = Math.pow(ox, n - 1), ay = Math.pow(oy, n - 1);
+        const L = Math.pow(ax * ox + ay * oy, 1 / n);    // norma n de (ox, oy)
+        const g = Math.hypot(ax, ay) || 1;
+        outside = (L - r) * Math.pow(L, n - 1) / g;
+        nx = ax / g; ny = ay / g;
+      } else {
+        outside = Math.max(qx, qy) - r;
+        if (qx > qy) { nx = 1; ny = 0; } else { nx = 0; ny = 1; }
+      }
       const inside = -outside;                           // distância até a borda, para dentro
       const i = (y * w + x) * 4;
       let dx = 0, dy = 0;
       if (inside > 0 && inside < bezel) {
-        let nx, ny;                                      // normal para fora
-        if (qx > 0 && qy > 0) { const l = Math.hypot(qx, qy) || 1; nx = qx / l; ny = qy / l; }
-        else if (qx > qy) { nx = 1; ny = 0; } else { nx = 0; ny = 1; }
-        nx *= Math.sign(px) || 1; ny *= Math.sign(py) || 1;
-        const m = PROFILE[Math.round((inside / bezel) * (PROFILE.length - 1))] * maxPx;
+        nx *= Math.sign(px) || 1; ny *= Math.sign(py) || 1;  // normal para fora
+        const m = profileAt(inside / bezel) * maxPx;
         dx = -nx * m; dy = -ny * m;                      // a luz vem de mais para dentro
       }
       d[i] = 128 + Math.round((dx / scale) * 255);
@@ -83,12 +108,12 @@ function displacementMap(w, h, r, bezel, maxPx) {
   return { url: c.toDataURL('image/png'), scale };
 }
 
-function filterFor(w, h, r) {
-  const key = `${w}x${h}x${r}`;
+function filterFor(w, h, r, n = 2) {
+  const key = `${w}x${h}x${r}x${n}`;
   if (cache.has(key)) return cache.get(key);
   const bezel = Math.max(6, Math.min(r, Math.min(w, h) / 2) * 0.72);
   const maxPx = Math.min(16, bezel * 0.7);
-  const { url, scale } = displacementMap(w, h, Math.min(r, w / 2, h / 2), bezel, maxPx);
+  const { url, scale } = displacementMap(w, h, Math.min(r, w / 2, h / 2), n, bezel, maxPx);
   const id = `lg${++seq}`;
   const NS = 'http://www.w3.org/2000/svg';
   const f = document.createElementNS(NS, 'filter');
@@ -116,7 +141,7 @@ function apply(el) {
   if (w < 8 || h < 8 || w > 900 || h > 300) { el.style.removeProperty('--lg'); return; }
   const cs = getComputedStyle(el);
   const r = Math.round(Math.min(parseFloat(cs.borderTopLeftRadius) || 0, w / 2, h / 2));
-  el.style.setProperty('--lg', `url(#${filterFor(w, h, r)})`);
+  el.style.setProperty('--lg', `url(#${filterFor(w, h, r, cornerExponent(cs))})`);
 }
 
 const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(list => { for (const e of list) apply(e.target); }) : null;
